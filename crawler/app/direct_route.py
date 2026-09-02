@@ -47,6 +47,8 @@ _VIRTUAL_MARKERS = (
 )
 _FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 _CREATE_NO_WINDOW = 0x08000000
+_SYSTEM_DNS_FAST_WAIT_S = 0.35
+_SYSTEM_DNS_TIMEOUT_S = 2.0
 
 
 @dataclass(frozen=True)
@@ -80,11 +82,18 @@ def _usable_ipv4(value: str, *, allow_private: bool = True) -> bool:
         address = ipaddress.ip_address(str(value).strip())
     except ValueError:
         return False
-    if address.version != 4 or address.is_loopback or address.is_link_local or address.is_unspecified:
+    if (
+        address.version != 4
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_unspecified
+        or address.is_multicast
+        or address.is_reserved
+    ):
         return False
     if address in _FAKE_IP_NETWORK:
         return False
-    return allow_private or not address.is_private
+    return allow_private or address.is_global
 
 
 def _powershell_json(script: str, timeout_s: float = 5.0):
@@ -298,6 +307,64 @@ _dns_lock = threading.Lock()
 _dns_cache: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
 
 
+@dataclass
+class _SystemIPv4Lookup:
+    completed: threading.Event
+    addresses: tuple[str, ...] = ()
+
+
+def _begin_system_ipv4_lookup(host: str) -> _SystemIPv4Lookup:
+    lookup_state = _SystemIPv4Lookup(threading.Event())
+
+    def lookup() -> None:
+        try:
+            answers = socket.getaddrinfo(
+                host,
+                443,
+                family=socket.AF_INET,
+                type=socket.SOCK_STREAM,
+            )
+        except (OSError, UnicodeError):
+            addresses: tuple[str, ...] = ()
+        else:
+            addresses = tuple(
+                dict.fromkeys(
+                    str(sockaddr[0])
+                    for _, _, _, _, sockaddr in answers
+                    if sockaddr
+                    and _usable_ipv4(str(sockaddr[0]), allow_private=False)
+                )
+            )
+        lookup_state.addresses = addresses
+        lookup_state.completed.set()
+
+    threading.Thread(
+        target=lookup,
+        name=f"bipai-system-dns-{host}",
+        daemon=True,
+    ).start()
+    return lookup_state
+
+
+def _resolve_system_ipv4(host: str) -> tuple[str, ...]:
+    """读取系统解析结果，但拒绝 TUN 常见的 Fake-IP 地址。
+
+    部分路由器只把 DNS 交给 DHCP 指定的上游服务器，并不在网关自身监听
+    UDP/53；另一些 VPN 也会阻断绑定到物理网卡的 DNS 包。此时系统解析器
+    仍可能返回真实公网 A 记录。先复用这个结果，再用 ``CURLOPT_INTERFACE``
+    直连源站，可以避免首次搜索把数秒预算耗在必然超时的 UDP 探测上。
+
+    Fake-IP、私网、回环和链路本地地址都会被过滤；若 VPN 只返回 Fake-IP，
+    调用方仍会继续尝试物理网卡 DNS，不会把虚拟地址写入 curl RESOLVE。
+    """
+    # getaddrinfo 没有跨平台的单次超时参数；守护线程让系统 DNS 黑洞也不能
+    # 越过严格搜索预算。超时后继续走下面的物理 DNS 回退。
+    lookup = _begin_system_ipv4_lookup(host)
+    if not lookup.completed.wait(_SYSTEM_DNS_TIMEOUT_S):
+        return ()
+    return lookup.addresses
+
+
 def resolve_physical_ipv4(host: str, route: PhysicalRoute | None = None) -> tuple[str, ...]:
     host = host.strip().lower().rstrip(".")
     route = route or get_physical_route()
@@ -309,16 +376,37 @@ def resolve_physical_ipv4(host: str, route: PhysicalRoute | None = None) -> tupl
         cached = _dns_cache.get(key)
         if cached and cached[0] > now:
             return cached[1]
-    addresses: tuple[str, ...] = ()
-    for dns_server in (*route.dns_servers, route.gateway):
-        if not _usable_ipv4(dns_server):
-            continue
-        try:
-            addresses = _query_dns_a(host, dns_server, route)
-        except OSError:
-            continue
-        if addresses:
-            break
+    # 系统解析器通常已经由 VPN/本机 DNS 服务正确处理 CNAME，并且在非
+    # Fake-IP 模式下能立即给出真实公网地址。先给快速结果一个很短窗口；
+    # 若它仍在解析，则让物理 DNS 同时推进，避免任何一路独占首次搜索预算。
+    system_started_at = time.monotonic()
+    system_lookup = _begin_system_ipv4_lookup(host)
+    system_lookup.completed.wait(_SYSTEM_DNS_FAST_WAIT_S)
+    addresses = system_lookup.addresses
+    if not addresses:
+        for dns_server in dict.fromkeys((*route.dns_servers, route.gateway)):
+            if not _usable_ipv4(dns_server):
+                continue
+            try:
+                addresses = _query_dns_a(host, dns_server, route)
+            except OSError:
+                addresses = ()
+            if addresses:
+                break
+            # Windows 系统 DNS 可能在物理 UDP/53 等待期间完成；保留并复用
+            # 这份结果，不能把“稍慢但成功”再次变成首次失败、第二次成功。
+            if system_lookup.completed.is_set() and system_lookup.addresses:
+                addresses = system_lookup.addresses
+                break
+    if not addresses:
+        # 有些本地 DNS 会快速返回空，而系统解析器仍在处理 CNAME/DoH。继续等
+        # 同一份查询的剩余预算，避免只给第二次搜索留下已变热的系统缓存。
+        remaining_wait = max(
+            0.0,
+            _SYSTEM_DNS_TIMEOUT_S - (time.monotonic() - system_started_at),
+        )
+        system_lookup.completed.wait(remaining_wait)
+        addresses = system_lookup.addresses
     if addresses:
         with _dns_lock:
             _dns_cache[key] = (now + 120.0, addresses)

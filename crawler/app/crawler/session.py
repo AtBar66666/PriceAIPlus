@@ -389,7 +389,7 @@ class Fetcher:
         self.direct_target = direct_target_for_url(self.base_url)
         if self.direct_target is not None:
             # 系统代理关闭后，TUN/Fake-IP 仍会接管请求。绑定真实物理地址并
-            # 写入由本地网关解析的真实 A 记录，源站看到的就是稳定国内出口。
+            # 写入已经排除 Fake-IP 的公网 A 记录，源站看到的就是稳定国内出口。
             curl_options[CurlOpt.INTERFACE] = self.direct_target.route.interface_ip
             curl_options[CurlOpt.RESOLVE] = [self.direct_target.curl_resolve_entry]
         self.session = cffi.Session(
